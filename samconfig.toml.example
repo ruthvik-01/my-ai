@@ -1,0 +1,18 @@
+version = 0.1
+
+[default]
+[default.deploy]
+[default.deploy.parameters]
+stack_name = "ai-gateway"
+region = "us-east-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
+parameter_overrides = [
+    "MantleBaseUrl=https://bedrock-mantle.us-east-1.api.aws",
+    "MantleApiKey=your-mantle-api-key",
+    "DefaultModel=claude-sonnet-4-6",
+    "DynamoDBTableName=AIConversations",
+    "S3BucketName=your-unique-bucket-name",
+    "LogLevel=INFO",
+    "CacheTtl=300"
+]

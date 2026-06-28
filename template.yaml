@@ -1,0 +1,264 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: AI Gateway - Production-ready OpenAI-compatible API
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 2048
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        PYTHONIOENCODING: utf-8
+        POWERTOOLS_SERVICE_NAME: ai-gateway
+
+Parameters:
+  MantleBaseUrl:
+    Type: String
+    Description: Bedrock Mantle API base URL
+    Default: https://bedrock-mantle.us-east-1.api.aws
+
+  MantleApiKey:
+    Type: String
+    Description: Mantle API Key
+    NoEcho: true
+
+  DefaultModel:
+    Type: String
+    Description: Default model to use
+    Default: claude-sonnet-4-6
+
+  DynamoDBTableName:
+    Type: String
+    Description: DynamoDB table name for conversations
+    Default: AIConversations
+
+  S3BucketName:
+    Type: String
+    Description: S3 bucket name for file storage
+
+  LogLevel:
+    Type: String
+    Description: Application log level
+    Default: INFO
+    AllowedValues:
+      - DEBUG
+      - INFO
+      - WARNING
+      - ERROR
+
+  CacheTtl:
+    Type: Number
+    Description: Model cache TTL in seconds
+    Default: 300
+
+Resources:
+  # DynamoDB Table
+  ConversationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref DynamoDBTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: conversation_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: conversation_id
+          KeyType: HASH
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  # S3 Bucket
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3BucketName
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+
+  # Lambda Execution Role
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-lambda-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource: !GetAtt ConversationsTable.Arn
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub ${FilesBucket.Arn}
+                  - !Sub ${FilesBucket.Arn}/*
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock:ListFoundationModels
+                Resource: '*'
+        - PolicyName: CloudWatchMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+
+  # Lambda Function
+  AIGatewayFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-ai-gateway
+      Description: AI Gateway - OpenAI-compatible API
+      CodeUri: backend/
+      Handler: lambda_handler.handler
+      Runtime: python3.12
+      Timeout: 60
+      MemorySize: 2048
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          MANTLE_BASE_URL: !Ref MantleBaseUrl
+          MANTLE_API_KEY: !Ref MantleApiKey
+          DEFAULT_MODEL: !Ref DefaultModel
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          S3_BUCKET: !Ref S3BucketName
+          LOG_LEVEL: !Ref LogLevel
+          CACHE_TTL: !Ref CacheTtl
+          AWS_RESOURCE: "true"
+      Events:
+        ApiEvent:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+            Timeout: 30
+
+  # Lambda Function URL (for streaming support)
+  AIGatewayFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: NONE
+      TargetFunctionArn: !Ref AIGatewayFunction
+      Cors:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        MaxAge: 86400
+
+  # CloudWatch Log Group
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AIGatewayFunction}
+      RetentionInDays: 30
+
+  # API Gateway - HTTP API
+  ApiGateway:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${AWS::StackName}-api
+      ProtocolType: HTTP
+      Target: !GetAtt AIGatewayFunction.Arn
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        MaxAge: 86400
+      FailOnWarnings: false
+
+  # API Gateway Stage
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ApiGateway
+      StageName: prod
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+
+  # Lambda Permission for API Gateway
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AIGatewayFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*
+
+Outputs:
+  APIEndpoint:
+    Description: API Gateway endpoint
+    Value: !Sub ${ApiGateway.ApiEndpoint}/prod
+    Export:
+      Name: !Sub ${AWS::StackName}-ApiEndpoint
+
+  LambdaFunctionUrl:
+    Description: Lambda Function URL (for streaming)
+    Value: !GetAtt AIGatewayFunctionUrl.FunctionUrl
+    Export:
+      Name: !Sub ${AWS::StackName}-FunctionUrl
+
+  DynamoDBTable:
+    Description: DynamoDB Table ARN
+    Value: !GetAtt ConversationsTable.Arn
+
+  S3Bucket:
+    Description: S3 Bucket ARN
+    Value: !GetAtt FilesBucket.Arn
